@@ -11,6 +11,12 @@ have to work around), not implementation detail.
 
 ## [Unreleased]
 
+## [0.1.162] - 2026-12-03
+
+### Fixed
+
+- Scheduled Security workflow no longer fails on `pin-project-lite` 0.2.17, which upstream yanked on crates.io; the lockfile now pins 0.2.19. No vulnerability was involved.
+
 ## [0.1.161] - 2026-11-24
 
 ### Fixed
