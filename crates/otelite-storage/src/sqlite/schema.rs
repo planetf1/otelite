@@ -158,6 +158,64 @@ END;",
     )
 }
 
+// On an existing v4 database the SQL in SQLite still omits the new alias.
+fn migrate_cache_write_alias(conn: &Connection) -> rusqlite::Result<()> {
+    use otelite_core::semconv;
+    conn.execute("BEGIN IMMEDIATE", [])?;
+    let result = (|| {
+        // Another connection may have completed the upgrade while this one waited.
+        let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version >= 5 {
+            return Ok(());
+        }
+        let alias = semconv::CACHE_WRITE_INPUT_TOKENS_ALIAS;
+        let legacy_keys: Vec<_> = semconv::CACHE_CREATION_TOKEN_KEYS
+            .iter()
+            .copied()
+            .filter(|key| *key != alias)
+            .collect();
+
+        // This is a fallback alias. Add only the correction for spans that
+        // have no legacy write value, without touching input, output, or reads.
+        conn.execute(
+            &format!(
+                "INSERT INTO spans_daily_llm(day, tool, model, cache_creation_tokens)
+                 SELECT strftime('%Y-%m-%d', datetime(start_time / 1000000000, 'unixepoch')),
+                        {tool}, {model}, SUM({writes})
+                 FROM spans
+                 WHERE {guard}
+                   AND (scope IS NULL OR json_valid(scope))
+                   AND CASE WHEN json_valid(attributes)
+                            THEN {writes} IS NOT NULL AND {legacy} IS NULL
+                            ELSE 0 END
+                 GROUP BY 1, 2, 3
+                 ON CONFLICT(day, tool, model) DO UPDATE SET
+                     cache_creation_tokens = spans_daily_llm.cache_creation_tokens
+                                             + excluded.cache_creation_tokens",
+                tool = semconv::scope_tool_expr("scope"),
+                model = semconv::model_expr("attributes"),
+                guard = semconv::llm_span_guard("attributes"),
+                writes = format_args!("CAST(json_extract(attributes, '$.\"{alias}\"') AS INTEGER)"),
+                legacy = semconv::coalesce_extract_cast("attributes", &legacy_keys, "INTEGER"),
+            ),
+            [],
+        )?;
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_spans_daily_llm_ai;
+             DROP TRIGGER IF EXISTS trg_spans_daily_llm_ad;",
+        )?;
+        conn.execute_batch(&v4_sync_triggers())?;
+        conn.pragma_update(None, "user_version", 5)
+    })();
+    match result {
+        Ok(()) => conn.execute("COMMIT", []).map(|_| ()),
+        Err(error) => {
+            let _ = conn.execute("ROLLBACK", []);
+            Err(error)
+        },
+    }
+}
+
 pub fn initialize_schema(conn: &Connection) -> Result<()> {
     // Enable WAL mode for better concurrency
     conn.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -883,7 +941,9 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
                 [],
             )?;
             conn.execute_batch(&v4_sync_triggers())?;
-            conn.pragma_update(None, "user_version", 4)?;
+            // This backfill already used the new alias and installed current
+            // triggers. Stamp v5 here so it is never backfilled twice.
+            conn.pragma_update(None, "user_version", 5)?;
             Ok((trace_rows, tool_rows, llm_rows))
         })();
         match result {
@@ -902,6 +962,8 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
                 return Err(e.into());
             },
         }
+    } else if version == 4 {
+        migrate_cache_write_alias(conn)?;
     }
 
     Ok(())
@@ -1079,7 +1141,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let has_index: bool = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master \
@@ -1206,7 +1268,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         // v3 and v4 both ran (the simulated DB was at v2).
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let rows: Vec<(String, i64)> = conn
             .prepare("SELECT name, timestamp FROM metric_latest ORDER BY name")
             .unwrap()
@@ -1337,7 +1399,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4, "v3 + v4 run to completion");
+        assert_eq!(version, 5, "both rollup migrations run to completion");
 
         // The merge keeps the trigger's row (same values here).
         let latest_ts: i64 = conn
@@ -1348,6 +1410,71 @@ mod tests {
             )
             .unwrap();
         assert_eq!(latest_ts, 500);
+    }
+
+    /// Existing SQLite databases keep their stored trigger SQL. Restore legacy
+    /// versions to exercise both historical rows and new inserts after upgrade.
+    #[test]
+    fn test_cache_write_alias_upgrade_backfills_and_refreshes_triggers() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_schema(&conn).unwrap();
+
+        let alias = r#"$."gen_ai.usage.cache_write_input_tokens""#;
+        let sql = v4_sync_triggers()
+            .replace(
+                &format!(", CAST(json_extract(new.attributes, '{alias}') AS INTEGER)"),
+                "",
+            )
+            .replace(
+                &format!(", CAST(json_extract(old.attributes, '{alias}') AS INTEGER)"),
+                "",
+            );
+        conn.execute_batch(
+            "DROP TRIGGER trg_spans_daily_llm_ai; DROP TRIGGER trg_spans_daily_llm_ad;",
+        )
+        .unwrap();
+        conn.execute_batch(&sql).unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
+
+        let write_alias = r#"{"gen_ai.system":"openai","gen_ai.request.model":"m",
+            "gen_ai.usage.input_tokens":42,"gen_ai.usage.cache_write_input_tokens":17,
+            "gen_ai.usage.cache_read_input_tokens":8}"#;
+        let both_spellings = r#"{"gen_ai.system":"openai","gen_ai.request.model":"m",
+            "gen_ai.usage.input_tokens":42,"gen_ai.usage.cache_write_input_tokens":17,
+            "gen_ai.usage.cache_write.input_tokens":23,"gen_ai.usage.cache_read_input_tokens":8}"#;
+        let insert = |span_id: &str, attrs: &str| {
+            conn.execute(
+                "INSERT INTO spans (trace_id, span_id, name, kind, start_time, end_time, attributes)
+                 VALUES ('t', ?1, 'llm.call', 0, 1000, 2000, ?2)",
+                rusqlite::params![span_id, attrs],
+            )
+            .unwrap();
+        };
+        let counts = || {
+            conn.query_row(
+                "SELECT input_tokens, cache_creation_tokens, cache_read_tokens FROM spans_daily_llm",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+            )
+            .unwrap()
+        };
+        insert("historical", write_alias);
+        insert("both", both_spellings);
+        assert_eq!(counts(), (84, 23, 16));
+
+        initialize_schema(&conn).unwrap();
+        assert_eq!(counts(), (84, 40, 16));
+        initialize_schema(&conn).unwrap();
+        assert_eq!(
+            counts(),
+            (84, 40, 16),
+            "reopening must not count the alias twice"
+        );
+        insert("new", write_alias);
+        assert_eq!(counts(), (126, 57, 24));
+        conn.execute("DELETE FROM spans WHERE span_id = 'historical'", [])
+            .unwrap();
+        assert_eq!(counts(), (84, 40, 16));
     }
 
     /// The v4 rollups backfill from pre-v4 history and their triggers
