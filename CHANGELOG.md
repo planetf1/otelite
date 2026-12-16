@@ -11,6 +11,8 @@ have to work around), not implementation detail.
 
 ## [Unreleased]
 
+## [0.1.163] - 2026-12-16
+
 ### Fixed
 
 - The nightly Security workflow is green again: `serde_json` is updated to 1.0.157, clearing three advisories for parsing untrusted JSON (skipped validation when deserializing `RawValue` from a map, a stack overflow parsing deeply nested `Value`s, and a non-UTF-8 error message from `bool` map keys), and the yanked `serde` 1.0.229 family is bumped to 1.0.230.
