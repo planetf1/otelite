@@ -31,6 +31,9 @@ pub const OUTPUT_TOKEN_KEYS: &[&str] = &[
     "output_tokens",
 ];
 
+/// Underscored cache-write spelling emitted by the pi harness.
+pub const CACHE_WRITE_INPUT_TOKENS_ALIAS: &str = "gen_ai.usage.cache_write_input_tokens";
+
 /// Tokens written into the prompt cache on this request.
 pub const CACHE_CREATION_TOKEN_KEYS: &[&str] = &[
     "gen_ai.usage.cache_creation.input_tokens",
@@ -41,6 +44,7 @@ pub const CACHE_CREATION_TOKEN_KEYS: &[&str] = &[
     "gen_ai.usage.cache_creation_tokens",
     "cache_creation_input_tokens",
     "cache_creation_tokens",
+    CACHE_WRITE_INPUT_TOKENS_ALIAS,
 ];
 
 /// Tokens read from the prompt cache on this request.
